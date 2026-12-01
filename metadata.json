@@ -1,0 +1,6 @@
+{
+  "name": "Training Athletic Club — Membership Assistant",
+  "description": "Minimalist pure HTML5 and CSS3 interactive prototype of the Training Athletic Club Gym Membership Assistant for Sede Ciudad del Río.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
