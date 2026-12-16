@@ -10,6 +10,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+const OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
+const DEFAULT_OPENROUTER_MODEL = "openai/gpt-4o-mini";
+const FALLBACK_OPENROUTER_MODEL = "openrouter/free";
 const MODEL_NAME = "gemini-3.1-flash-lite";
 const FALLBACK_MODEL = "gemini-4-hydrogen";
 
@@ -127,9 +130,40 @@ interface RawParsedReply {
   suggestedBranch?: string;
 }
 
+const OPENROUTER_JSON_CONTRACT = `
+
+OUTPUT FORMAT (CRITICAL):
+Respond with ONLY a single valid JSON object (no markdown fences, no extra commentary) containing ALL of these keys in this exact order:
+{
+  "status": "verified_answer" | "out_of_scope" | "handoff",
+  "isHighImpact": true | false,
+  "appliedRule": "1 short sentence explaining why you answered or routed this way",
+  "errorTitle": "short calm title (used for out_of_scope, or brief label otherwise)",
+  "intro": "short 1-sentence intro (or empty string)",
+  "bullets": ["max 4 short bullets for verified_answer, or [] for out_of_scope/handoff"],
+  "summary": "1-3 concise sentences",
+  "sourceTitle": "short official source title",
+  "sourceUrl": "https://www.trainingathleticclub.com/inscribete",
+  "sourceExcerpt": "1-sentence excerpt from official policy",
+  "conversationSummary": "1-sentence anonymized summary for human advisor handoff (no personal data)",
+  "suggestedBranch": "ciudad-del-rio" | "sabaneta" | "itagui" | "dominican-republic"
+}`;
+
+function getOpenRouterApiKey(): string | null {
+  const key = process.env.OPENROUTER_API_KEY?.trim();
+  if (
+    !key ||
+    key === "YOUR_OPENROUTER_API_KEY" ||
+    key === "paste_your_openrouter_key_here"
+  ) {
+    return null;
+  }
+  return key;
+}
+
 function getGenAIClient() {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
     return null;
   }
   return new GoogleGenAI({
@@ -429,24 +463,15 @@ async function startServer() {
           }))
       : [];
 
-    const ai = getGenAIClient();
-    if (!ai) {
+    const openRouterApiKey = getOpenRouterApiKey();
+    const ai = openRouterApiKey ? null : getGenAIClient();
+
+    if (!openRouterApiKey && !ai) {
       return res.status(503).json({
         error:
-          "Gemini API key is not configured on the server. Please check Settings > Secrets.",
+          "No API key is configured on the server. Add OPENROUTER_API_KEY to your .env file and restart the server.",
       });
     }
-
-    const contents = [
-      ...sanitizedHistory.map((turn) => ({
-        role: turn.role,
-        parts: [{ text: turn.text }],
-      })),
-      {
-        role: "user",
-        parts: [{ text: trimmedMessage }],
-      },
-    ];
 
     // Configure Server-Sent Events (SSE) with proxy buffering disabled
     res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
@@ -456,9 +481,11 @@ async function startServer() {
     res.flushHeaders();
 
     let clientClosed = false;
+    const upstreamAbort = new AbortController();
     res.on("close", () => {
       if (!res.writableEnded) {
         clientClosed = true;
+        upstreamAbort.abort();
       }
     });
 
@@ -467,10 +494,179 @@ async function startServer() {
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
-    const runModelStream = async (
+    const emitPartialFromBuffer = (
+      fullText: string,
+      lastSignatureRef: { value: string }
+    ) => {
+      const partial = extractPartialReply(fullText);
+      const hasStatus =
+        partial.status === "verified_answer" ||
+        partial.status === "out_of_scope" ||
+        partial.status === "handoff";
+      const hasVisibleContent = Boolean(
+        partial.intro ||
+          (Array.isArray(partial.bullets) && partial.bullets.length > 0) ||
+          partial.summary ||
+          partial.errorTitle
+      );
+
+      if (hasStatus && hasVisibleContent) {
+        const snapshot = {
+          status: partial.status,
+          isHighImpact: Boolean(partial.isHighImpact),
+          appliedRule: partial.appliedRule ?? "",
+          intro: partial.intro ?? "",
+          bullets: Array.isArray(partial.bullets)
+            ? partial.bullets.slice(0, 4)
+            : [],
+          summary: partial.summary ?? "",
+          errorTitle: partial.errorTitle ?? "",
+        };
+        const sig = JSON.stringify(snapshot);
+        if (sig !== lastSignatureRef.value) {
+          lastSignatureRef.value = sig;
+          sendEvent("partial", snapshot);
+        }
+      }
+    };
+
+    const runOpenRouterStream = async (
+      model: string,
+      useJsonMode: boolean
+    ): Promise<string> => {
+      const messages = [
+        {
+          role: "system" as const,
+          content: `${SYSTEM_INSTRUCTION}${OPENROUTER_JSON_CONTRACT}`,
+        },
+        ...sanitizedHistory.map((turn) => ({
+          role: turn.role === "model" ? ("assistant" as const) : ("user" as const),
+          content: turn.text,
+        })),
+        {
+          role: "user" as const,
+          content: trimmedMessage,
+        },
+      ];
+
+      const body: Record<string, unknown> = {
+        model,
+        messages,
+        stream: true,
+        temperature: 0.2,
+      };
+      if (useJsonMode) {
+        body.response_format = { type: "json_object" };
+      }
+
+      const upstream = await fetch(OPENROUTER_API_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${openRouterApiKey}`,
+          "Content-Type": "application/json",
+          "HTTP-Referer": process.env.APP_URL || `http://localhost:${PORT}`,
+          "X-Title": "Training Athletic Club Membership Assistant",
+        },
+        body: JSON.stringify(body),
+        signal: upstreamAbort.signal,
+      });
+
+      if (!upstream.ok) {
+        const rawErr = await upstream.text().catch(() => "");
+        const err = new Error(
+          rawErr || `OpenRouter request failed with status ${upstream.status}.`
+        ) as Error & { status?: number };
+        err.status = upstream.status;
+        throw err;
+      }
+
+      if (!upstream.body) {
+        throw new Error("OpenRouter returned an empty response stream.");
+      }
+
+      const reader = upstream.body.getReader();
+      const decoder = new TextDecoder();
+      let sseBuffer = "";
+      let fullText = "";
+      const lastSignatureRef = { value: "" };
+
+      const consumeLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line || line.startsWith(":")) return;
+        if (!line.startsWith("data:")) return;
+
+        const payloadStr = line.slice(5).trim();
+        if (!payloadStr || payloadStr === "[DONE]") return;
+
+        let parsedChunk: {
+          error?: { message?: string; code?: number };
+          choices?: Array<{
+            delta?: { content?: string | null };
+            message?: { content?: string | null };
+          }>;
+        };
+        try {
+          parsedChunk = JSON.parse(payloadStr) as typeof parsedChunk;
+        } catch {
+          return;
+        }
+
+        if (parsedChunk.error?.message) {
+          const streamErr = new Error(parsedChunk.error.message) as Error & {
+            status?: number;
+          };
+          if (typeof parsedChunk.error.code === "number") {
+            streamErr.status = parsedChunk.error.code;
+          }
+          throw streamErr;
+        }
+
+        const delta =
+          parsedChunk.choices?.[0]?.delta?.content ??
+          parsedChunk.choices?.[0]?.message?.content ??
+          "";
+        if (!delta) return;
+
+        fullText += delta;
+        emitPartialFromBuffer(fullText, lastSignatureRef);
+      };
+
+      while (!clientClosed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        sseBuffer += decoder.decode(value, { stream: true });
+        const lines = sseBuffer.split(/\r?\n/);
+        sseBuffer = lines.pop() ?? "";
+        for (const line of lines) {
+          consumeLine(line);
+        }
+      }
+
+      if (sseBuffer.trim()) {
+        consumeLine(sseBuffer);
+      }
+
+      return fullText;
+    };
+
+    const runGeminiStream = async (
       model: string,
       thinkingLevel: ThinkingLevel
     ): Promise<string> => {
+      if (!ai) {
+        throw new Error("Gemini client is not initialized.");
+      }
+      const contents = [
+        ...sanitizedHistory.map((turn) => ({
+          role: turn.role,
+          parts: [{ text: turn.text }],
+        })),
+        {
+          role: "user",
+          parts: [{ text: trimmedMessage }],
+        },
+      ];
+
       const stream = await ai.models.generateContentStream({
         model,
         contents,
@@ -483,44 +679,14 @@ async function startServer() {
       });
 
       let fullText = "";
-      let lastSignature = "";
+      const lastSignatureRef = { value: "" };
 
       for await (const chunk of stream) {
         if (clientClosed) break;
         const delta = chunk.text ?? "";
         if (!delta) continue;
         fullText += delta;
-
-        const partial = extractPartialReply(fullText);
-        const hasStatus =
-          partial.status === "verified_answer" ||
-          partial.status === "out_of_scope" ||
-          partial.status === "handoff";
-        const hasVisibleContent = Boolean(
-          partial.intro ||
-            (Array.isArray(partial.bullets) && partial.bullets.length > 0) ||
-            partial.summary ||
-            partial.errorTitle
-        );
-
-        if (hasStatus && hasVisibleContent) {
-          const snapshot = {
-            status: partial.status,
-            isHighImpact: Boolean(partial.isHighImpact),
-            appliedRule: partial.appliedRule ?? "",
-            intro: partial.intro ?? "",
-            bullets: Array.isArray(partial.bullets)
-              ? partial.bullets.slice(0, 4)
-              : [],
-            summary: partial.summary ?? "",
-            errorTitle: partial.errorTitle ?? "",
-          };
-          const sig = JSON.stringify(snapshot);
-          if (sig !== lastSignature) {
-            lastSignature = sig;
-            sendEvent("partial", snapshot);
-          }
-        }
+        emitPartialFromBuffer(fullText, lastSignatureRef);
       }
 
       return fullText;
@@ -528,14 +694,49 @@ async function startServer() {
 
     try {
       let fullText = "";
-      try {
-        fullText = await runModelStream(MODEL_NAME, ThinkingLevel.MINIMAL);
-      } catch (primaryErr: unknown) {
-        const { status } = extractReadableError(primaryErr);
-        if ((status === 503 || status === 504 || status === 429) && !clientClosed) {
-          fullText = await runModelStream(FALLBACK_MODEL, ThinkingLevel.LOW);
-        } else {
-          throw primaryErr;
+
+      if (openRouterApiKey) {
+        const primaryOpenRouterModel =
+          process.env.OPENROUTER_MODEL?.trim() || DEFAULT_OPENROUTER_MODEL;
+        const preferJsonMode = !primaryOpenRouterModel.endsWith(":free") &&
+          primaryOpenRouterModel !== FALLBACK_OPENROUTER_MODEL;
+
+        try {
+          fullText = await runOpenRouterStream(
+            primaryOpenRouterModel,
+            preferJsonMode
+          );
+        } catch (primaryErr: unknown) {
+          if (clientClosed) throw primaryErr;
+          const { status, message: errMsg } = extractReadableError(primaryErr);
+
+          // Retry without response_format if the chosen model rejects json_object
+          if (status === 400 && preferJsonMode && /response_format|json/i.test(errMsg)) {
+            fullText = await runOpenRouterStream(primaryOpenRouterModel, false);
+          } else if (
+            primaryOpenRouterModel !== FALLBACK_OPENROUTER_MODEL &&
+            (status === 402 ||
+              status === 404 ||
+              status === 429 ||
+              status === 502 ||
+              status === 503 ||
+              status === 504)
+          ) {
+            fullText = await runOpenRouterStream(FALLBACK_OPENROUTER_MODEL, false);
+          } else {
+            throw primaryErr;
+          }
+        }
+      } else {
+        try {
+          fullText = await runGeminiStream(MODEL_NAME, ThinkingLevel.MINIMAL);
+        } catch (primaryErr: unknown) {
+          const { status } = extractReadableError(primaryErr);
+          if ((status === 503 || status === 504 || status === 429) && !clientClosed) {
+            fullText = await runGeminiStream(FALLBACK_MODEL, ThinkingLevel.LOW);
+          } else {
+            throw primaryErr;
+          }
         }
       }
 
@@ -544,11 +745,17 @@ async function startServer() {
         return;
       }
 
-      const cleaned = fullText
+      let cleaned = fullText
         .trim()
         .replace(/^```(?:json)?\s*/i, "")
         .replace(/\s*```$/i, "")
         .trim();
+
+      const firstBrace = cleaned.indexOf("{");
+      const lastBrace = cleaned.lastIndexOf("}");
+      if (firstBrace !== -1 && lastBrace > firstBrace) {
+        cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+      }
 
       if (!cleaned) {
         sendEvent("error", {
@@ -572,7 +779,11 @@ async function startServer() {
       sendEvent("done", normalized);
       res.end();
     } catch (err: unknown) {
-      console.error("Gemini streaming /api/chat error:", err);
+      if (clientClosed) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      console.error("Chat streaming /api/chat error:", err instanceof Error ? err.message : err);
       const { message: errMessage } = extractReadableError(err);
       sendEvent("error", { error: errMessage });
       if (!res.writableEnded) {
